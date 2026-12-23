@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""ai-context-mcp: Lightweight Stdio MCP Server for Cross-AI Context & Handoff.
+
+Mount identically in Claude Code, Claude Desktop, Codex, and Antigravity/Gemini
+so every AI shares the exact same LIVE_CONTEXT.md & handoff ledger.
+Pure Python 3.9+ standard library. Zero external dependencies.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+AI_HANDOFF_BIN = Path(os.environ.get("AI_HANDOFF_BIN", str(SCRIPT_DIR / "ai-handoff")))
+WORKSPACE = Path(os.environ.get("AI_WORKSPACE", str(Path.home() / "Workspace"))).expanduser()
+PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
+
+TOOLS = [
+    {
+        "name": "get_cross_ai_context",
+        "description": "Read the live cross-AI handoff ledger and flight recorder timeline across Claude, Codex, and Gemini/Antigravity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "write_handoff",
+        "description": "Write an explicit stage handoff (completed work, modified files, next steps, blockers) for the next AI session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Current AI identifier: claude | codex | gemini | cursor"},
+                "project": {"type": "string", "description": "Project or repository name"},
+                "summary": {"type": "string", "description": "Concise summary of what was accomplished"},
+                "next_steps": {"type": "string", "description": "Exact next step for the incoming AI"},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of created or modified file paths",
+                },
+                "blockers": {"type": "string", "description": "Known caveats or blockers (optional)"},
+            },
+            "required": ["agent", "summary"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_workspace",
+        "description": "List recently active directories inside the unified AI workspace ($AI_WORKSPACE).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit_per_zone": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def mcp_text(text: str, is_error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def call_tool(name: str, args: dict) -> dict:
+    if name == "get_cross_ai_context":
+        p = subprocess.run([sys.executable, str(AI_HANDOFF_BIN), "show"], text=True, capture_output=True, timeout=15)
+        return mcp_text(p.stdout or p.stderr, is_error=(p.returncode != 0))
+
+    if name == "write_handoff":
+        files_csv = ",".join(args.get("files") or [])
+        cmd = [
+            sys.executable,
+            str(AI_HANDOFF_BIN),
+            "add",
+            "--agent", str(args.get("agent", "unknown")),
+            "--project", str(args.get("project", "workspace")),
+            "--summary", str(args.get("summary", "")),
+            "--next", str(args.get("next_steps", "")),
+            "--files", files_csv,
+            "--blockers", str(args.get("blockers", "")),
+        ]
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
+        return mcp_text(p.stdout or p.stderr, is_error=(p.returncode != 0))
+
+    if name == "list_workspace":
+        lim = int(args.get("limit_per_zone") or 10)
+        zones = {}
+        if WORKSPACE.exists():
+            for z in sorted(WORKSPACE.iterdir()):
+                if z.name.startswith("."):
+                    continue
+                target = z.resolve()
+                if target.is_dir():
+                    entries = sorted(
+                        [x for x in target.iterdir() if not x.name.startswith(".")],
+                        key=lambda x: x.stat().st_mtime,
+                        reverse=True,
+                    )[:lim]
+                    zones[z.name] = {
+                        "path": str(z),
+                        "recent_items": [x.name for x in entries],
+                    }
+        return mcp_text(json.dumps(zones, ensure_ascii=False, indent=2))
+
+    return mcp_text(f"Unknown tool: {name}", is_error=True)
+
+
+def handle(msg: dict) -> dict | None:
+    if "id" not in msg:
+        return None
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        req_proto = params.get("protocolVersion")
+        proto = req_proto if req_proto in PROTOCOLS else PROTOCOLS[-1]
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "cross-ai-handoff", "version": "1.0.0"},
+                "instructions": "Cross-AI unified handoff bus for Claude, Codex, and Gemini/Antigravity. Call get_cross_ai_context at session start and write_handoff before finishing a stage.",
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        res = call_tool(params.get("name", ""), params.get("arguments") or {})
+        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+            resp = handle(msg)
+        except Exception as e:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

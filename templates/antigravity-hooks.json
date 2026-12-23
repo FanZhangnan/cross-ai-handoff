@@ -1,0 +1,18 @@
+{
+  "cross-ai-handoff": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "$HOME/.local/bin/ai-handoff hook-agy-start",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "$HOME/.local/bin/ai-handoff hook-agy-stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

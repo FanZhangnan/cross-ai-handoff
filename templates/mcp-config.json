@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "cross-ai-handoff": {
+      "command": "python3",
+      "args": [
+        "/ABSOLUTE/PATH/TO/.local/bin/ai-context-mcp"
+      ]
+    }
+  }
+}

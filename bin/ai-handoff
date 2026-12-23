@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""ai-handoff: Zero-Token Cross-AI Flight Recorder & Automatic Handoff Bus.
+
+Unifies Claude Code, Codex, and Gemini / Antigravity on one workstation:
+1. Auto-harvests recent work from local AI databases & JSONL transcripts (<100ms, 0 tokens)
+2. Tracks explicit stage handoffs (`ai-handoff add ...`) in $AI_HUB_DIR/handoffs.jsonl
+3. Atomically renders $AI_HUB_DIR/LIVE_CONTEXT.md (single source of truth for every AI)
+4. Serves native SessionStart / Stop lifecycle hooks for Antigravity/Gemini and Claude Code
+
+Pure Python 3.9+ standard library. Zero external dependencies.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HOME = Path.home()
+WORKSPACE = Path(os.environ.get("AI_WORKSPACE", str(HOME / "Workspace"))).expanduser()
+HUB_DIR = Path(os.environ.get("AI_HUB_DIR", str(WORKSPACE / ".ai-hub"))).expanduser()
+LIVE_MD = HUB_DIR / "LIVE_CONTEXT.md"
+HANDOFFS_JSONL = HUB_DIR / "handoffs.jsonl"
+TZ_NAME = os.environ.get("AI_TZ", "UTC")
+try:
+    TZ_LOCAL = ZoneInfo(TZ_NAME)
+except Exception:
+    TZ_LOCAL = datetime.timezone.utc
+
+
+def read_tail_lines(path: Path, max_bytes: int = 98304) -> list[str]:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                raw = f.read().decode("utf-8", errors="ignore")
+                lines = raw.splitlines()
+                return lines[1:] if len(lines) > 1 else lines
+            return f.read().decode("utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+
+
+def clean_text(s: str, limit: int = 220) -> str:
+    s = re.sub(r"<USER_REQUEST>|</USER_REQUEST>", "", s)
+    s = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", s, flags=re.S)
+    s = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", s, flags=re.S)
+    s = re.sub(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", "", s, flags=re.S)
+    s = re.sub(r"\s+", " ", s).strip()
+    return (s[:limit] + "…") if len(s) > limit else s
+
+
+def fmt_ts(epoch_or_iso: float | int | str) -> tuple[float, str]:
+    try:
+        if isinstance(epoch_or_iso, (int, float)):
+            val = float(epoch_or_iso)
+            if val > 1e12:
+                val /= 1000.0
+            dt = datetime.datetime.fromtimestamp(val, tz=TZ_LOCAL)
+            return val, dt.strftime("%m-%d %H:%M")
+        s = str(epoch_or_iso).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        dt_loc = dt.astimezone(TZ_LOCAL)
+        return dt_loc.timestamp(), dt_loc.strftime("%m-%d %H:%M")
+    except Exception:
+        return 0.0, str(epoch_or_iso)[:16]
+
+
+def harvest_gemini(limit: int = 5) -> list[dict]:
+    items = []
+    db = HOME / ".gemini/antigravity/conversation_summaries.db"
+    if not db.exists():
+        return items
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        rows = conn.execute(
+            "SELECT conversation_id, title, last_modified_time, workspace_uris, step_count "
+            "FROM conversation_summaries WHERE nesting_depth=0 ORDER BY last_modified_time DESC LIMIT ?",
+            (limit + 3,),
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return items
+
+    for cid, title, mtime, ws_raw, steps in rows:
+        t_path = HOME / ".gemini/antigravity/brain" / cid / ".system_generated/logs/transcript.jsonl"
+        user_q, ai_ans = "", ""
+        files: list[str] = []
+        if t_path.exists():
+            for line in read_tail_lines(t_path, 131072):
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                tp = d.get("type")
+                if tp == "USER_INPUT" and d.get("content"):
+                    m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", d["content"], flags=re.S)
+                    cand = clean_text(m.group(1) if m else d["content"], 180)
+                    if cand:
+                        user_q = cand
+                elif tp == "PLANNER_RESPONSE":
+                    if d.get("content"):
+                        cand_a = clean_text(d["content"], 220)
+                        if cand_a:
+                            ai_ans = cand_a
+                    for tc in d.get("tool_calls") or []:
+                        fn = tc.get("name", "")
+                        args = tc.get("arguments") or tc.get("args") or {}
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except Exception:
+                                args = {}
+                        if fn in ("write_file", "edit_file") and isinstance(args, dict) and args.get("Path"):
+                            fp = str(args["Path"]).strip().strip('"').strip("'")
+                            if ".system_generated" not in fp and fp not in files:
+                                files.append(fp)
+        if not user_q and not title:
+            continue
+        epoch, ts_str = fmt_ts(mtime)
+        ws = ""
+        if ws_raw:
+            ws = ws_raw.replace('["file://', "").replace('"]', "").replace("%20", " ")
+        items.append({
+            "agent": "Gemini/Antigravity",
+            "epoch": epoch,
+            "time": ts_str,
+            "title": title or user_q[:50],
+            "cwd": ws or str(WORKSPACE),
+            "user_request": user_q,
+            "outcome": ai_ans or f"Executed {steps} steps",
+            "files": files[-5:],
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def harvest_codex(limit: int = 5) -> list[dict]:
+    items = []
+    db = HOME / ".codex/state_5.sqlite"
+    if not db.exists():
+        return items
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        rows = conn.execute(
+            "SELECT id, title, cwd, updated_at, rollout_path FROM threads "
+            "WHERE source NOT LIKE '%guardian%' ORDER BY updated_at DESC LIMIT ?",
+            (limit + 6,),
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return items
+
+    for _tid, title, cwd, updated_at, rollout_path in rows:
+        user_q, ai_ans = "", ""
+        files: list[str] = []
+        rp = Path(rollout_path) if rollout_path else None
+        if rp and rp.exists():
+            for line in read_tail_lines(rp, 131072):
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                p = d.get("payload") or {}
+                if d.get("type") == "response_item" and p.get("type") == "message":
+                    role = p.get("role")
+                    txt = " ".join(
+                        c.get("text", "") for c in (p.get("content") or []) if isinstance(c, dict)
+                    ).strip()
+                    if not txt:
+                        continue
+                    if role == "user":
+                        user_q = clean_text(txt, 180)
+                    elif role == "assistant":
+                        ai_ans = clean_text(txt, 220)
+        if not user_q and not title:
+            continue
+        epoch, ts_str = fmt_ts(updated_at)
+        items.append({
+            "agent": "Codex",
+            "epoch": epoch,
+            "time": ts_str,
+            "title": title or user_q[:50],
+            "cwd": cwd or str(WORKSPACE),
+            "user_request": user_q,
+            "outcome": ai_ans,
+            "files": files[-5:],
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def harvest_claude(limit: int = 5) -> list[dict]:
+    items = []
+    proj_root = HOME / ".claude/projects"
+    if not proj_root.exists():
+        return items
+    jsonl_files = sorted(
+        proj_root.glob("*/*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for jf in jsonl_files[: limit + 8]:
+        user_q, ai_ans, cwd, last_ts = "", "", "", jf.stat().st_mtime
+        files: list[str] = []
+        for line in read_tail_lines(jf, 98304):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            tp = d.get("type")
+            if d.get("cwd"):
+                cwd = d["cwd"]
+            if d.get("timestamp"):
+                last_ts = d["timestamp"]
+            if tp in ("user", "assistant"):
+                msg = d.get("message") or {}
+                cnt = msg.get("content", "")
+                if isinstance(cnt, list):
+                    texts = []
+                    for c in cnt:
+                        if isinstance(c, dict):
+                            if c.get("type") == "text":
+                                texts.append(c.get("text", ""))
+                            elif c.get("type") == "tool_use" and c.get("name") in ("Write", "Edit", "MultiEdit"):
+                                fp = (c.get("input") or {}).get("file_path")
+                                if fp and fp not in files:
+                                    files.append(fp)
+                    txt = " ".join(texts).strip()
+                else:
+                    txt = str(cnt).strip()
+                if not txt:
+                    continue
+                if tp == "user":
+                    user_q = clean_text(txt, 180)
+                else:
+                    ai_ans = clean_text(txt, 220)
+        if user_q or ai_ans:
+            epoch, ts_str = fmt_ts(last_ts)
+            items.append({
+                "agent": "Claude",
+                "epoch": epoch,
+                "time": ts_str,
+                "title": user_q[:55] or jf.stem,
+                "cwd": cwd or str(WORKSPACE),
+                "user_request": user_q,
+                "outcome": ai_ans,
+                "files": files[-5:],
+            })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def load_explicit_handoffs(limit: int = 8) -> list[dict]:
+    if not HANDOFFS_JSONL.exists():
+        return []
+    out = []
+    for line in read_tail_lines(HANDOFFS_JSONL, 65536):
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            pass
+    return list(reversed(out[-limit:]))
+
+
+def sync_all(harvest_logs: bool = True) -> dict:
+    HUB_DIR.mkdir(parents=True, exist_ok=True)
+    explicit = load_explicit_handoffs(8)
+    timeline: list[dict] = []
+    if harvest_logs and os.environ.get("AI_HANDOFF_SKIP_LOGS", "0") != "1":
+        timeline = harvest_gemini(5) + harvest_codex(5) + harvest_claude(5)
+        timeline.sort(key=lambda x: x["epoch"], reverse=True)
+
+    now_str = datetime.datetime.now(TZ_LOCAL).strftime("%Y-%m-%d %H:%M:%S %Z")
+    lines = [
+        "# Cross-AI Live Context & Handoff Ledger (`LIVE_CONTEXT.md`)",
+        f"> Updated: `{now_str}` | Workspace: `{WORKSPACE}` | Hub: `{HUB_DIR}`",
+        "",
+        "## 1. Explicit Stage Handoffs (Read First)",
+    ]
+    if explicit:
+        for h in explicit:
+            files_s = ", ".join(f"`{f}`" for f in (h.get("files") or []))
+            lines.append(f"- **[{h.get('time')}] `{h.get('agent')}` · {h.get('project', 'workspace')}**")
+            lines.append(f"  - Done: {h.get('summary')}")
+            if h.get("next_steps"):
+                lines.append(f"  - **Next**: {h.get('next_steps')}")
+            if h.get("blockers"):
+                lines.append(f"  - Blockers: {h.get('blockers')}")
+            if files_s:
+                lines.append(f"  - Files: {files_s}")
+    else:
+        lines.append("- *(No explicit handoffs yet. Run `ai-handoff add` or call MCP `write_handoff`.)*")
+    lines.append("")
+
+    if timeline:
+        lines.append("## 2. Flight Recorder Timeline (Auto-Harvested from Local AI Logs)")
+        for item in timeline:
+            lines.append(f"- **[{item['time']}] `{item['agent']}`** (`{item['cwd']}`)")
+            if item.get("user_request"):
+                lines.append(f"  - Request: {item['user_request']}")
+            if item.get("outcome"):
+                lines.append(f"  - Outcome: {item['outcome']}")
+            if item.get("files"):
+                f_str = ", ".join(f"`{Path(p).name}`" for p in item["files"][:4])
+                lines.append(f"  - Modified: {f_str}")
+        lines.append("")
+
+    content = "\n".join(lines).strip() + "\n"
+    tmp = LIVE_MD.with_suffix(".md.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, LIVE_MD)
+
+    return {
+        "updated_at": now_str,
+        "live_context_path": str(LIVE_MD),
+        "explicit_handoffs": explicit,
+        "timeline": timeline,
+        "markdown": content,
+    }
+
+
+def add_handoff(agent: str, project: str, summary: str, next_steps: str, files: list[str], blockers: str) -> dict:
+    HUB_DIR.mkdir(parents=True, exist_ok=True)
+    now = datetime.datetime.now(TZ_LOCAL)
+    entry = {
+        "timestamp": now.isoformat(),
+        "time": now.strftime("%m-%d %H:%M"),
+        "agent": agent,
+        "project": project,
+        "summary": summary,
+        "next_steps": next_steps,
+        "files": [f.strip() for f in files if f.strip()],
+        "blockers": blockers,
+    }
+    with HANDOFFS_JSONL.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    sync_all()
+    return entry
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Zero-Token Cross-AI Shared Context & Automatic Handoff Bus")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_sync = sub.add_parser("sync", help="Harvest Claude/Codex/Gemini logs and atomically update LIVE_CONTEXT.md")
+    p_sync.add_argument("--quiet", action="store_true")
+    p_sync.add_argument("--json", action="store_true")
+
+    p_show = sub.add_parser("show", help="Sync and print LIVE_CONTEXT.md")
+    p_show.add_argument("--json", action="store_true")
+
+    p_add = sub.add_parser("add", help="Record an explicit stage handoff for the next AI")
+    p_add.add_argument("--agent", required=True, help="claude | codex | gemini | cursor | other")
+    p_add.add_argument("--project", default="workspace")
+    p_add.add_argument("--summary", required=True, help="What was completed")
+    p_add.add_argument("--next", default="", help="Next steps for the incoming AI")
+    p_add.add_argument("--files", default="", help="Comma-separated modified file paths")
+    p_add.add_argument("--blockers", default="", help="Caveats or blockers")
+
+    sub.add_parser("hook-agy-start", help="Antigravity/Gemini SessionStart hook")
+    sub.add_parser("hook-agy-stop", help="Antigravity/Gemini Stop hook")
+    sub.add_parser("hook-claude-start", help="Claude Code SessionStart hook")
+    sub.add_parser("hook-claude-stop", help="Claude Code Stop hook")
+
+    args = ap.parse_args()
+    cmd = args.cmd or "show"
+
+    if cmd == "add":
+        files = [x for x in args.files.split(",") if x.strip()]
+        entry = add_handoff(args.agent, args.project, args.summary, args.next, files, args.blockers)
+        print(json.dumps({"ok": True, "handoff": entry, "live_context": str(LIVE_MD)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "hook-agy-start":
+        _ = sys.stdin.read()
+        data = sync_all()
+        msg = "[Cross-AI Unified Context Auto-Injected]\n\n" + data["markdown"]
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
+        return 0
+
+    if cmd == "hook-agy-stop":
+        _ = sys.stdin.read()
+        sync_all()
+        print(json.dumps({"decision": "allow"}))
+        return 0
+
+    if cmd == "hook-claude-start":
+        _ = sys.stdin.read()
+        data = sync_all()
+        print(json.dumps({
+            "continue": True,
+            "suppressOutput": True,
+            "systemMessage": "[Cross-AI Unified Context]\n" + data["markdown"],
+        }, ensure_ascii=False))
+        return 0
+
+    if cmd == "hook-claude-stop":
+        _ = sys.stdin.read()
+        sync_all()
+        print(json.dumps({"continue": True, "suppressOutput": True}))
+        return 0
+
+    data = sync_all()
+    if getattr(args, "json", False):
+        print(json.dumps({k: v for k, v in data.items() if k != "markdown"}, ensure_ascii=False, indent=2))
+    elif not getattr(args, "quiet", False):
+        print(data["markdown"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
