@@ -47,6 +47,14 @@ def read_tail_lines(path: Path, max_bytes: int = 98304) -> list[str]:
         return []
 
 
+def safe_mtime(path: Path) -> float:
+    """mtime that never raises: transcripts can be rotated or deleted while we scan."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def clean_text(s: str, limit: int = 220) -> str:
     s = re.sub(r"<USER_REQUEST>|</USER_REQUEST>", "", s)
     s = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", s, flags=re.S)
@@ -209,11 +217,11 @@ def harvest_claude(limit: int = 5) -> list[dict]:
         return items
     jsonl_files = sorted(
         proj_root.glob("*/*.jsonl"),
-        key=lambda p: p.stat().st_mtime,
+        key=safe_mtime,
         reverse=True,
     )
     for jf in jsonl_files[: limit + 8]:
-        user_q, ai_ans, cwd, last_ts = "", "", "", jf.stat().st_mtime
+        user_q, ai_ans, cwd, last_ts = "", "", "", safe_mtime(jf)
         files: list[str] = []
         for line in read_tail_lines(jf, 98304):
             try:
@@ -320,9 +328,13 @@ def sync_all(harvest_logs: bool = True) -> dict:
         lines.append("")
 
     content = "\n".join(lines).strip() + "\n"
-    tmp = LIVE_MD.with_suffix(".md.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, LIVE_MD)
+    tmp = LIVE_MD.with_name(f"{LIVE_MD.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, LIVE_MD)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
     return {
         "updated_at": now_str,
@@ -352,6 +364,49 @@ def add_handoff(agent: str, project: str, summary: str, next_steps: str, files: 
     return entry
 
 
+# Claude Code replaces any hook string longer than 10,000 characters with a file path
+# plus a 2,000-character preview, so keep the injected context under that cap.
+CLAUDE_CONTEXT_LIMIT = 9000
+
+HOOK_FALLBACKS = {
+    "hook-agy-start": {"injectSteps": []},
+    "hook-agy-stop": {"decision": "allow"},
+    "hook-claude-start": {"continue": True, "suppressOutput": True},
+    "hook-claude-stop": {"continue": True, "suppressOutput": True},
+}
+
+
+def clip_context(markdown: str, limit: int = CLAUDE_CONTEXT_LIMIT) -> str:
+    """Cut on a line boundary. Explicit handoffs come first in the file, so they survive."""
+    if len(markdown) <= limit:
+        return markdown
+    head = markdown[:limit]
+    head = head[: head.rfind("\n")] if "\n" in head else head
+    return head + f"\n\n(Truncated. Full ledger: {LIVE_MD})\n"
+
+
+def run_hook(cmd: str) -> dict:
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+    data = sync_all()
+    if cmd == "hook-agy-start":
+        msg = "[Cross-AI Unified Context Auto-Injected]\n\n" + data["markdown"]
+        return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+    if cmd == "hook-claude-start":
+        # `systemMessage` is only shown to the user; `additionalContext` is what Claude reads.
+        return {
+            "continue": True,
+            "suppressOutput": True,
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": "[Cross-AI Unified Context]\n" + clip_context(data["markdown"]),
+            },
+        }
+    return dict(HOOK_FALLBACKS[cmd])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-Token Cross-AI Shared Context & Automatic Handoff Bus")
     sub = ap.add_subparsers(dest="cmd")
@@ -364,7 +419,7 @@ def main() -> int:
     p_show.add_argument("--json", action="store_true")
 
     p_add = sub.add_parser("add", help="Record an explicit stage handoff for the next AI")
-    p_add.add_argument("--agent", required=True, help="claude | codex | gemini | cursor | other")
+    p_add.add_argument("--agent", required=True, help="claude | codex | gemini | perplexity | cursor | other")
     p_add.add_argument("--project", default="workspace")
     p_add.add_argument("--summary", required=True, help="What was completed")
     p_add.add_argument("--next", default="", help="Next steps for the incoming AI")
@@ -385,33 +440,15 @@ def main() -> int:
         print(json.dumps({"ok": True, "handoff": entry, "live_context": str(LIVE_MD)}, ensure_ascii=False, indent=2))
         return 0
 
-    if cmd == "hook-agy-start":
-        _ = sys.stdin.read()
-        data = sync_all()
-        msg = "[Cross-AI Unified Context Auto-Injected]\n\n" + data["markdown"]
-        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False))
-        return 0
-
-    if cmd == "hook-agy-stop":
-        _ = sys.stdin.read()
-        sync_all()
-        print(json.dumps({"decision": "allow"}))
-        return 0
-
-    if cmd == "hook-claude-start":
-        _ = sys.stdin.read()
-        data = sync_all()
-        print(json.dumps({
-            "continue": True,
-            "suppressOutput": True,
-            "systemMessage": "[Cross-AI Unified Context]\n" + data["markdown"],
-        }, ensure_ascii=False))
-        return 0
-
-    if cmd == "hook-claude-stop":
-        _ = sys.stdin.read()
-        sync_all()
-        print(json.dumps({"continue": True, "suppressOutput": True}))
+    if cmd in HOOK_FALLBACKS:
+        # A hook must always print one valid JSON object and exit 0. Anything else
+        # (a traceback, a non-zero exit) surfaces as a hook error in the host AI.
+        try:
+            out = run_hook(cmd)
+        except Exception as e:
+            print(f"ai-handoff {cmd} failed: {e}", file=sys.stderr)
+            out = dict(HOOK_FALLBACKS[cmd])
+        print(json.dumps(out, ensure_ascii=False))
         return 0
 
     data = sync_all()
