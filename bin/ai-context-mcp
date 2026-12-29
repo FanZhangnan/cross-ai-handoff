@@ -34,7 +34,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "description": "Current AI identifier: claude | codex | gemini | cursor"},
+                "agent": {"type": "string", "description": "Current AI identifier: claude | codex | gemini | perplexity | cursor"},
                 "project": {"type": "string", "description": "Project or repository name"},
                 "summary": {"type": "string", "description": "Concise summary of what was accomplished"},
                 "next_steps": {"type": "string", "description": "Exact next step for the incoming AI"},
@@ -63,6 +63,14 @@ TOOLS = [
 ]
 
 
+def safe_mtime(path: Path) -> float:
+    """mtime that never raises (broken symlinks, files removed mid-listing)."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def mcp_text(text: str, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
@@ -73,7 +81,12 @@ def call_tool(name: str, args: dict) -> dict:
         return mcp_text(p.stdout or p.stderr, is_error=(p.returncode != 0))
 
     if name == "write_handoff":
-        files_csv = ",".join(args.get("files") or [])
+        if not str(args.get("agent") or "").strip() or not str(args.get("summary") or "").strip():
+            return mcp_text("write_handoff needs a non-empty `agent` and `summary`.", is_error=True)
+        files = args.get("files") or []
+        if isinstance(files, str):
+            files = [files]
+        files_csv = ",".join(str(f) for f in files)
         cmd = [
             sys.executable,
             str(AI_HANDOFF_BIN),
@@ -89,7 +102,10 @@ def call_tool(name: str, args: dict) -> dict:
         return mcp_text(p.stdout or p.stderr, is_error=(p.returncode != 0))
 
     if name == "list_workspace":
-        lim = int(args.get("limit_per_zone") or 10)
+        try:
+            lim = max(1, min(30, int(args.get("limit_per_zone") or 10)))
+        except (TypeError, ValueError):
+            lim = 10
         zones = {}
         if WORKSPACE.exists():
             for z in sorted(WORKSPACE.iterdir()):
@@ -97,11 +113,11 @@ def call_tool(name: str, args: dict) -> dict:
                     continue
                 target = z.resolve()
                 if target.is_dir():
-                    entries = sorted(
-                        [x for x in target.iterdir() if not x.name.startswith(".")],
-                        key=lambda x: x.stat().st_mtime,
-                        reverse=True,
-                    )[:lim]
+                    try:
+                        children = [x for x in target.iterdir() if not x.name.startswith(".")]
+                    except OSError:
+                        continue
+                    entries = sorted(children, key=safe_mtime, reverse=True)[:lim]
                     zones[z.name] = {
                         "path": str(z),
                         "recent_items": [x.name for x in entries],
@@ -136,7 +152,14 @@ def handle(msg: dict) -> dict | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        res = call_tool(params.get("name", ""), params.get("arguments") or {})
+        # A failing tool must still answer with the caller's id, otherwise the client
+        # waits on that request until it times out.
+        try:
+            res = call_tool(params.get("name", ""), params.get("arguments") or {})
+        except subprocess.TimeoutExpired:
+            res = mcp_text("ai-handoff timed out after 15s.", is_error=True)
+        except Exception as e:
+            res = mcp_text(f"{type(e).__name__}: {e}", is_error=True)
         return {"jsonrpc": "2.0", "id": req_id, "result": res}
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
@@ -148,9 +171,16 @@ def main() -> int:
             continue
         try:
             msg = json.loads(line)
-            resp = handle(msg)
-        except Exception as e:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}
+        except ValueError as e:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {e}"}}
+        else:
+            if not isinstance(msg, dict):
+                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected a JSON object"}}
+            else:
+                try:
+                    resp = handle(msg)
+                except Exception as e:
+                    resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": f"Internal error: {e}"}}
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()
